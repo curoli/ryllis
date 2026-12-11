@@ -11,7 +11,14 @@ use glob::{MatchOptions, Pattern};
 use minijinja::{Environment, UndefinedBehavior, Value, context, syntax::SyntaxConfig};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use pulldown_cmark::{Event, Parser, Tag, html};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use url::Url;
+
+use crate::{
+    check::{self, LinkDiagnostic, StaleTranslation, TranslationReview},
+    routes::{self, Manifest, Redirect, Route},
+};
 
 const DEFAULT_TEMPLATE: &str = include_str!("page.html");
 const URL_SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -23,7 +30,8 @@ const URL_SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
 struct Page {
     file: PathBuf,
     html: String,
-    links: Vec<String>,
+    links: Vec<MarkdownLink>,
+    real: bool,
 }
 
 struct Asset {
@@ -31,12 +39,20 @@ struct Asset {
     source: PathBuf,
 }
 
+#[derive(Clone)]
+struct MarkdownLink {
+    target: String,
+    source: String,
+    line: Option<usize>,
+}
+
 struct Markdown {
     title: String,
     html: String,
-    links: Vec<String>,
+    links: Vec<MarkdownLink>,
 }
 
+#[derive(Serialize)]
 pub struct MissingTranslation {
     pub path: PathBuf,
     pub present: Vec<String>,
@@ -49,6 +65,9 @@ pub struct Site {
     pages: BTreeMap<String, Page>,
     assets: BTreeMap<String, Asset>,
     missing_translations: Vec<MissingTranslation>,
+    redirects: BTreeMap<String, String>,
+    pub source_revisions: BTreeMap<String, String>,
+    pub stale_translations: Vec<StaleTranslation>,
 }
 
 impl Site {
@@ -57,6 +76,8 @@ impl Site {
         default_language: &str,
         template: Option<&Path>,
         assets: &[Pattern],
+        redirects: &[Redirect],
+        translation_reviews: &[TranslationReview],
     ) -> Result<Self> {
         let template = match template {
             Some(path) => read_text(path)?,
@@ -165,6 +186,7 @@ impl Site {
                 .build()?,
         );
         let mut rendered = BTreeMap::new();
+        let mut source_revisions = BTreeMap::new();
         for (language, sources) in &content {
             let pages = Value::from_iter(sources.keys().map(|path| {
                 let url = page_url(&Path::new(language).join(path.with_extension("html")));
@@ -179,10 +201,16 @@ impl Site {
             let mut translations = BTreeMap::new();
             for (relative, path) in sources {
                 let source = read_text(path)?;
-                let markdown = if ["{{", "{%", "{#"]
+                if *language == default_language {
+                    source_revisions.insert(
+                        display_path(relative),
+                        format!("sha256:{:x}", Sha256::digest(source.as_bytes())),
+                    );
+                }
+                let templated = ["{{", "{%", "{#"]
                     .iter()
-                    .any(|marker| source.contains(marker))
-                {
+                    .any(|marker| source.contains(marker));
+                let markdown = if templated {
                     environment.render_named_str(
                         &path.to_string_lossy(),
                         &source,
@@ -191,7 +219,11 @@ impl Site {
                 } else {
                     source
                 };
-                translations.insert(relative.clone(), render_markdown(path, &markdown));
+                let source_name = display_path(&Path::new(language).join(relative));
+                translations.insert(
+                    relative.clone(),
+                    render_markdown(path, &markdown, &source_name, templated),
+                );
             }
             rendered.insert(language, translations);
         }
@@ -232,7 +264,16 @@ impl Site {
                         ("content", &body),
                     ],
                 );
-                pages.insert(url, Page { file, html, links });
+                let real = translations.contains_key(*path);
+                pages.insert(
+                    url,
+                    Page {
+                        file,
+                        html,
+                        links,
+                        real,
+                    },
+                );
             }
             if !missing.is_empty() {
                 missing_translations.push(MissingTranslation {
@@ -263,23 +304,87 @@ impl Site {
                 );
             }
         }
-        Ok(Self {
+        let stale_translations = check::stale_translations(
+            translation_reviews,
+            &default_language,
+            &source_revisions,
+            |page, language| {
+                content
+                    .get(language)
+                    .is_some_and(|sources| sources.contains_key(page))
+            },
+        )?;
+        let mut site = Self {
             default_language,
             languages,
             pages,
             assets: asset_files,
             missing_translations,
-        })
+            redirects: BTreeMap::new(),
+            source_revisions,
+            stale_translations,
+        };
+        let real_pages = site
+            .pages
+            .iter()
+            .filter(|(_, page)| page.real)
+            .map(|(url, _)| url.clone())
+            .collect();
+        site.redirects = routes::redirects(redirects, &site.languages, &real_pages, |path| {
+            site.exported_link_exists(path) || site.preview_path_exists(path)
+        })?;
+        Ok(site)
+    }
+
+    pub fn manifest(&self) -> Manifest {
+        let routes = self
+            .pages
+            .iter()
+            .map(|(url, page)| {
+                (
+                    url.clone(),
+                    if page.real {
+                        Route::Page
+                    } else {
+                        Route::Placeholder
+                    },
+                )
+            })
+            .chain(self.assets.keys().map(|url| (url.clone(), Route::Asset)))
+            .chain(
+                self.redirects
+                    .iter()
+                    .map(|(url, to)| (url.clone(), Route::Redirect { to: to.clone() })),
+            )
+            .collect();
+        Manifest::new(routes)
+    }
+
+    pub fn redirect(&self, path: &str) -> Option<&str> {
+        self.redirects
+            .get(&normalize_url_path(path)?)
+            .map(String::as_str)
+    }
+
+    fn preview_path_exists(&self, path: &str) -> bool {
+        let fallback = self.preview_fallback(path);
+        self.assets.contains_key(path)
+            || self.assets.contains_key(&fallback)
+            || self.prefixed_page(&fallback).is_some()
+    }
+
+    fn preview_fallback(&self, path: &str) -> String {
+        match self.language_prefix(path) {
+            Some((language, rest)) => format!("/{language}{rest}"),
+            None => format!("/{}{path}", self.default_language),
+        }
     }
 
     pub fn preview(&self, path: &str) -> Result<Option<(String, Vec<u8>)>> {
         let Some(path) = normalize_url_path(path) else {
             return Ok(None);
         };
-        let fallback = match self.language_prefix(&path) {
-            Some((language, rest)) => format!("/{language}{rest}"),
-            None => format!("/{}{path}", self.default_language),
-        };
+        let fallback = self.preview_fallback(&path);
         if let Some(asset) = self
             .assets
             .get(&path)
@@ -336,23 +441,29 @@ impl Site {
         &self.missing_translations
     }
 
-    pub fn broken_links(&self) -> BTreeSet<String> {
+    pub fn link_diagnostics(&self) -> BTreeSet<LinkDiagnostic> {
         let origin = Url::parse("https://ryllis.invalid/").expect("valid static origin");
         let mut broken = BTreeSet::new();
         for (path, page) in &self.pages {
             let base = origin.join(path).expect("valid generated path");
             for link in &page.links {
                 // Absolute and protocol-relative URLs refer to the deployed site or other sites.
-                if Url::parse(link).is_ok() || link.starts_with("//") {
+                if Url::parse(&link.target).is_ok() || link.target.starts_with("//") {
                     continue;
                 }
-                match base.join(link) {
-                    Ok(target) if target.origin() != origin.origin() => {}
-                    Ok(target) if self.exported_link_exists(target.path()) => {}
-                    _ => {
-                        broken.insert(format!("{path} → {link}"));
-                    }
-                }
+                let redirect_to = match base.join(&link.target) {
+                    Ok(target) if target.origin() != origin.origin() => continue,
+                    Ok(target) if self.exported_link_exists(target.path()) => continue,
+                    Ok(target) => self.redirect(target.path()).map(str::to_owned),
+                    Err(_) => None,
+                };
+                broken.insert(LinkDiagnostic {
+                    page: path.clone(),
+                    link: link.target.clone(),
+                    source: link.source.clone(),
+                    line: link.line,
+                    redirect_to,
+                });
             }
         }
         broken
@@ -463,13 +574,26 @@ fn read_content(
     Ok(())
 }
 
-fn render_markdown(path: &Path, source: &str) -> Markdown {
-    let parser = Parser::new(source);
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn render_markdown(path: &Path, source: &str, source_name: &str, templated: bool) -> Markdown {
+    let parser = Parser::new(source).into_offset_iter();
+    let newlines = if templated {
+        Vec::new()
+    } else {
+        source
+            .match_indices('\n')
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
     let mut title = String::new();
     let mut reading_heading = false;
     let mut found_heading = false;
     let mut links = Vec::new();
-    let events = parser.map(|event| {
+    let events = parser.map(|(event, range)| {
         match &event {
             Event::Start(Tag::Heading { .. }) if !found_heading => reading_heading = true,
             Event::End(pulldown_cmark::TagEnd::Heading(_)) if reading_heading => {
@@ -479,7 +603,12 @@ fn render_markdown(path: &Path, source: &str) -> Markdown {
             Event::Text(text) | Event::Code(text) if reading_heading => title.push_str(text),
             Event::SoftBreak | Event::HardBreak if reading_heading => title.push(' '),
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                links.push(dest_url.to_string())
+                links.push(MarkdownLink {
+                    target: dest_url.to_string(),
+                    source: source_name.to_owned(),
+                    line: (!templated)
+                        .then(|| 1 + newlines.partition_point(|index| *index < range.start)),
+                });
             }
             _ => {}
         }
@@ -589,7 +718,7 @@ fn read_text(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn normalize_url_path(path: &str) -> Option<String> {
+pub(crate) fn normalize_url_path(path: &str) -> Option<String> {
     path.split('/')
         .map(|segment| {
             percent_decode_str(segment)
@@ -629,7 +758,7 @@ mod tests {
         fs::write(root.join("en/banner image.svg"), "<svg/>").unwrap();
 
         let patterns = ["*.css", "*.svg"].map(|pattern| Pattern::new(pattern).unwrap());
-        let site = Site::load(root, "en", None, &patterns).unwrap();
+        let site = Site::load(root, "en", None, &patterns, &[], &[]).unwrap();
         assert_eq!(
             site.preview("/site.css").unwrap().unwrap(),
             ("text/css".into(), b"body {}".to_vec())
@@ -656,6 +785,7 @@ mod tests {
                     file: Path::new("en").join("About.html"),
                     html: url.to_owned(),
                     links: Vec::new(),
+                    real: true,
                 };
                 (url.to_owned(), page)
             })
@@ -666,6 +796,9 @@ mod tests {
             pages,
             assets: BTreeMap::new(),
             missing_translations: Vec::new(),
+            redirects: BTreeMap::new(),
+            source_revisions: BTreeMap::new(),
+            stale_translations: Vec::new(),
         };
 
         let error = site.write(&output).unwrap_err();

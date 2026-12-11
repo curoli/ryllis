@@ -8,6 +8,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::{check::TranslationReview, routes::Redirect};
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -16,6 +18,8 @@ pub struct Config {
     pub default_language: Option<String>,
     pub template: Option<PathBuf>,
     pub assets: Vec<String>,
+    pub redirects: Vec<Redirect>,
+    pub translation_reviews: Vec<TranslationReview>,
     pub bind: Option<SocketAddr>,
 }
 

@@ -72,3 +72,67 @@ The example site's news index generates its links from `pages`. Use a MiniJinja 
 ````
 
 Template errors identify the Markdown file and line. The shared HTML layout is applied separately and uses the slots described above.
+
+## URL moves and route snapshots
+
+Keep links in your Markdown pointed at the new page. Declare the old URL for
+bookmarks and external links in the site's configuration:
+
+```toml
+[[redirects]]
+from = "projects/sanqi.html"
+to = "projects/xieqi.html"
+
+# Optional: use exact absolute paths for an old unprefixed route.
+[[redirects]]
+from = "/projects/sanqi.html"
+to = "/en/projects/xieqi.html"
+```
+
+Relative pairs apply to every generated language, preserving the language.
+An absolute pair applies only to the exact old path. Declare slash and
+`index.html` variants separately if both old URLs need to keep working.
+Every target must be a real canonical page (not an asset or missing-translation
+placeholder). Ryllis rejects duplicate sources, collisions and redirect chains
+or loops. Aliases do not enter the Markdown page index or generated navigation.
+`check` points out internal links to old paths without treating them as broken.
+
+```sh
+ryllis --config ryllis.toml routes > current-routes.json
+ryllis --config ryllis.toml routes --against deployed-routes.json
+```
+
+The versioned JSON snapshot lists canonical page routes, placeholders, assets
+and declared redirects (with their targets). The comparison reports `added`,
+`removed`, `redirected` (former content now covered by a redirect) and
+`changed` (e.g. a real page became a placeholder). Archive the snapshot from
+the deployed source revision to compare against in CI. A diff reports changes;
+it doesn't decide which removals are acceptable.
+
+Preview responds to declared aliases with an HTTP 301 and forwards the query
+string. A static build does not write alias pages or change hosting settings.
+Configure the production host to serve permanent redirects from the same
+snapshot's redirect entries and verify them there. Unprefixed default-language
+rewrites that the host provides are not listed unless declared as aliases.
+
+## Review diagnostics
+
+`ryllis check --format json` reports broken links, links to aliases, missing
+and stale translations, and the current revisions of default-language Markdown
+sources. Broken links still cause a nonzero exit. Links identify the source
+Markdown file and, for plain Markdown, the line. For MiniJinja sources there is
+no source line for a rendered link, so its line is left unset.
+
+To track a translation, copy the current `source_revisions` value for the
+page from the JSON report after reviewing the translation:
+
+```toml
+[[translation_reviews]]
+page = "projects/xieqi.md"
+language = "de"
+reviewed_against = "sha256:<copy the current digest from the report>"
+```
+
+Ryllis warns when the default-language Markdown source changes after that
+review. This is opt-in and does not fail the build; the hash covers the source
+file, not changes to shared templates, assets, or translations themselves.

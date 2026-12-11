@@ -393,3 +393,229 @@ assets = ["*.svg", "*.css", "assets", "scripts/**/*.js", "*.html"]
         "{error}"
     );
 }
+
+fn configured(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ryllis"))
+        .current_dir(root)
+        .args(["--config", "ryllis.toml"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn json(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+#[test]
+fn route_snapshot_diff_and_same_language_aliases() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_source(
+        root,
+        "ryllis.toml",
+        "source = 'content'\nassets = ['*.svg']",
+    );
+    for tag in ["en", "de"] {
+        write_source(
+            root,
+            &format!("content/{tag}/index.md"),
+            "{% for item in pages if item.directory == 'projects' %}[Project]({{ item.url }}){% endfor %}",
+        );
+        write_source(root, &format!("content/{tag}/projects/sanqi.md"), "# Sanqi");
+    }
+    write_source(root, "content/en/removed.md", "# Removed");
+    write_source(root, "content/logo.svg", "<svg/>");
+    let before = configured(root, &["routes"]);
+    assert!(before.status.success());
+    assert_eq!(
+        json(&before)["routes"]["/de/removed.html"]["kind"],
+        "placeholder"
+    );
+    assert_eq!(json(&before)["routes"]["/logo.svg"]["kind"], "asset");
+    fs::write(root.join("before.json"), before.stdout).unwrap();
+    fs::remove_file(root.join("content/en/removed.md")).unwrap();
+    for tag in ["en", "de"] {
+        let project = root.join(format!("content/{tag}/projects"));
+        fs::rename(project.join("sanqi.md"), project.join("xieqi.md")).unwrap();
+    }
+    fs::write(
+        root.join("ryllis.toml"),
+        r#"source = "content"
+assets = ["*.svg"]
+[[redirects]]
+from = "projects/sanqi.html"
+to = "projects/xieqi.html"
+[[redirects]]
+from = "/projects/sanqi.html"
+to = "/en/projects/xieqi.html"
+"#,
+    )
+    .unwrap();
+
+    let manifest = configured(root, &["routes"]);
+    assert!(manifest.status.success());
+    let routes = json(&manifest);
+    assert_eq!(routes["schema"], 1);
+    assert_eq!(
+        routes["routes"]["/de/projects/sanqi.html"]["to"],
+        "/de/projects/xieqi.html"
+    );
+    assert_eq!(
+        routes["routes"]["/en/projects/sanqi.html"]["to"],
+        "/en/projects/xieqi.html"
+    );
+    assert_eq!(
+        routes["routes"]["/projects/sanqi.html"]["to"],
+        "/en/projects/xieqi.html"
+    );
+    assert_eq!(manifest.stdout, configured(root, &["routes"]).stdout);
+
+    let diff = configured(root, &["routes", "--against", "before.json"]);
+    assert!(diff.status.success());
+    let diff = json(&diff);
+    assert_eq!(
+        diff["removed"],
+        serde_json::json!(["/de/removed.html", "/en/removed.html"])
+    );
+    assert_eq!(
+        diff["redirected"]["/de/projects/sanqi.html"],
+        "/de/projects/xieqi.html"
+    );
+    assert!(
+        diff["added"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("/de/projects/xieqi.html"))
+    );
+
+    let build = configured(root, &["build", "--output", "public"]);
+    assert!(build.status.success());
+    let index = fs::read_to_string(root.join("public/de/index.html")).unwrap();
+    assert!(index.contains("projects/xieqi.html"));
+    assert!(!index.contains("sanqi"));
+    assert!(!root.join("public/de/projects/sanqi.html").exists());
+    // Internal links to an old URL still resolve and are surfaced as actionable warnings.
+    write_source(
+        root,
+        "content/de/index.md",
+        "[Old](/de/projects/sanqi.html)",
+    );
+    let check = configured(root, &["check", "--format", "json"]);
+    assert!(check.status.success());
+    assert_eq!(
+        json(&check)["redirected_links"][0]["redirect_to"],
+        "/de/projects/xieqi.html"
+    );
+
+    fs::remove_file(root.join("content/de/projects/xieqi.md")).unwrap();
+    let check = configured(root, &["check"]);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("translation placeholder"));
+}
+
+#[test]
+fn rejects_redirect_collisions_chains_loops_and_ambiguous_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_source(root, "content/en/index.md", "# Home");
+    write_source(root, "content/en/new.md", "# New");
+    write_source(root, "content/en/old.svg", "<svg/>");
+    for (rules, expected) in [
+        (
+            "[[redirects]]\nfrom='old.svg'\nto='new.html'",
+            "conflicts with an existing page or asset",
+        ),
+        (
+            "[[redirects]]\nfrom='index.html'\nto='new.html'",
+            "conflicts with an existing page or asset",
+        ),
+        (
+            "[[redirects]]\nfrom='old.html'\nto='new.html'\n[[redirects]]\nfrom='/en/old.html'\nto='/en/new.html'",
+            "duplicate redirect source",
+        ),
+        (
+            "[[redirects]]\nfrom='first.html'\nto='second.html'\n[[redirects]]\nfrom='second.html'\nto='new.html'",
+            "chains and loops",
+        ),
+        (
+            "[[redirects]]\nfrom='old.html'\nto='old.html'",
+            "chains and loops",
+        ),
+        (
+            "[[redirects]]\nfrom='/en/%2e%2e/past.html'\nto='/en/new.html'",
+            "invalid redirect path",
+        ),
+        (
+            "[[redirects]]\nfrom='/en/old.html'\nto='//elsewhere.invalid/en/new.html'",
+            "invalid redirect path",
+        ),
+        (
+            "[[redirects]]\nfrom='old.html'\nto='/en/new.html'",
+            "two absolute or two language-relative paths",
+        ),
+    ] {
+        write_source(
+            root,
+            "ryllis.toml",
+            &format!("source='content'\nassets=['*.svg']\n{rules}"),
+        );
+        let check = configured(root, &["check"]);
+        let error = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            !check.status.success() && error.contains(expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn structured_diagnostics_mark_stale_reviews_and_give_honest_link_locations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_source(root, "ryllis.toml", "source='content'");
+    write_source(
+        root,
+        "content/en/index.md",
+        "# Home\n\n[Broken](/lost.html)",
+    );
+    write_source(
+        root,
+        "content/de/index.md",
+        "# Start\n\n[Vorlage]({{ '/lost.html' }})",
+    );
+    let check = configured(root, &["check", "--format", "json"]);
+    assert!(!check.status.success());
+    let report = json(&check);
+    assert_eq!(report["broken_links"][0]["source"], "de/index.md");
+    assert!(report["broken_links"][0]["line"].is_null());
+    assert_eq!(report["broken_links"][1]["source"], "en/index.md");
+    assert_eq!(report["broken_links"][1]["line"], 3);
+
+    write_source(root, "content/en/index.md", "# Home");
+    write_source(root, "content/de/index.md", "# Start");
+    let report = json(&configured(root, &["check", "--format", "json"]));
+    let hash = report["source_revisions"]["index.md"].as_str().unwrap();
+    write_source(
+        root,
+        "ryllis.toml",
+        &format!(
+            "source='content'\n[[translation_reviews]]\npage='index.md'\nlanguage='de'\nreviewed_against='{hash}'"
+        ),
+    );
+    let check = configured(root, &["check", "--format", "json"]);
+    assert!(check.status.success());
+    assert_eq!(json(&check)["stale_translations"], serde_json::json!([]));
+    write_source(root, "content/en/index.md", "# Home, updated");
+    let check = configured(root, &["check", "--format", "json"]);
+    assert!(check.status.success());
+    let report = json(&check);
+    let stale = &report["stale_translations"][0];
+    assert_eq!(stale["language"], "de");
+    assert_eq!(stale["reviewed_against"], hash);
+    assert_eq!(
+        stale["current_revision"],
+        report["source_revisions"]["index.md"]
+    );
+}
