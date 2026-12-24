@@ -597,6 +597,10 @@ fn structured_diagnostics_mark_stale_reviews_and_give_honest_link_locations() {
     write_source(root, "content/de/index.md", "# Start");
     let report = json(&configured(root, &["check", "--format", "json"]));
     let hash = report["source_revisions"]["index.md"].as_str().unwrap();
+    assert_eq!(
+        hash,
+        "sha256:1d30f572201fed5f955c5b2536a7942c6132e51e82dafa29ec87fbc5a70c839d"
+    );
     write_source(
         root,
         "ryllis.toml",

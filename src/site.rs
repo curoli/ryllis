@@ -204,7 +204,13 @@ impl Site {
                 if *language == default_language {
                     source_revisions.insert(
                         display_path(relative),
-                        format!("sha256:{:x}", Sha256::digest(source.as_bytes())),
+                        format!(
+                            "sha256:{}",
+                            Sha256::digest(source.as_bytes())
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        ),
                     );
                 }
                 let templated = ["{{", "{%", "{#"]
